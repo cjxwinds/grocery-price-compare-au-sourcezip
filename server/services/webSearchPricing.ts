@@ -52,7 +52,10 @@ interface SearchResult extends ExtractedPrice {
   store: StoreName;
 }
 
-async function searchTavily(query: string, domain?: string): Promise<TavilyResponse> {
+async function searchTavily(
+  query: string,
+  opts: { includeDomain?: string; excludeDomain?: string } = {}
+): Promise<TavilyResponse> {
   const apiKey = process.env.TAVILY_API_KEY;
   if (!apiKey) {
     throw new Error("TAVILY_API_KEY is not configured");
@@ -64,7 +67,8 @@ async function searchTavily(query: string, domain?: string): Promise<TavilyRespo
     max_results: 6,
     include_answer: false,
   };
-  if (domain) body.include_domains = [domain];
+  if (opts.includeDomain) body.include_domains = [opts.includeDomain];
+  if (opts.excludeDomain) body.exclude_domains = [opts.excludeDomain];
 
   const response = await fetch(TAVILY_ENDPOINT, {
     method: "POST",
@@ -86,7 +90,8 @@ async function searchTavily(query: string, domain?: string): Promise<TavilyRespo
 async function extractPriceFromResults(
   itemName: string,
   storeLabel: string,
-  results: TavilySearchResult[]
+  results: TavilySearchResult[],
+  mode: "strict" | "lenient" = "strict"
 ): Promise<ExtractedPrice> {
   if (results.length === 0) {
     return {
@@ -130,7 +135,17 @@ Rules:
 - If the user query is SPECIFIC (mentions a brand, variety, or attribute like "organic", "free range", "Tip Top", "full cream"), pick the closest match instead of the cheapest.
 - Skip clearly irrelevant items (e.g. "garlic bread" when the query is "bread", "apple juice" when the query is "apple", "almond milk" when the query is "milk") unless the user explicitly asked for them.
 - If you cannot find a clear price clearly attributed to ${storeLabel}, set found=false and price/quantity/unit to null.
-- Prefer a productUrl from ${storeLabel}'s own domain when available; otherwise return the URL of the snippet you used.`,
+- Prefer a productUrl from ${storeLabel}'s own domain when available; otherwise return the URL of the snippet you used.
+${
+  mode === "lenient"
+    ? `\nIMPORTANT (lenient mode): These snippets come from third-party sources (news, social media, blogs, comparison sites) because ${storeLabel}'s own page does not expose its price in indexed text. You SHOULD accept a price that:
+  • is explicitly stated for ${storeLabel} (e.g. "Woolworths 2L milk $3.10", "Woolies — 78c each", "at Woolworths it's about $4.50")
+  • appears in a snippet dated within the last ~2 years, or where no date is given but the price seems contemporary
+  • is the most recently mentioned of multiple prices for the same product
+  • appears in a comparison table that lists prices for several supermarkets in chronological rows — in this case, identify the column for ${storeLabel} (it may be inferable from context, surrounding text, or column position consistent with "Coles | Woolworths | Aldi" ordering) and pick the MOST RECENT row's price.
+Approximate phrasing like "about $X" or "around $X" is acceptable — round to the stated value. Only set found=false if NO snippet attributes any price to ${storeLabel} for an item resembling "${itemName}". When in doubt between extracting an approximate price vs returning nothing, PREFER to extract — the user can click the productUrl to verify.`
+    : ""
+}`,
       },
       {
         role: "user",
@@ -189,19 +204,21 @@ async function searchStoreForProduct(itemName: string, store: StoreName): Promis
   try {
     // Pass 1: search restricted to the store's official domain (preferred — canonical price).
     const primaryQuery = `${itemName} price ${label} Australia`;
-    const primary = await searchTavily(primaryQuery, domain);
+    const primary = await searchTavily(primaryQuery, { includeDomain: domain });
     const primaryResults = primary.results ?? [];
     const primaryExtract = await extractPriceFromResults(itemName, label, primaryResults);
     if (primaryExtract.found && primaryExtract.price) {
       return { store, ...primaryExtract };
     }
 
-    // Pass 2: fall back to a broader open-web search and let the LLM pick a result
-    // that explicitly attributes a price to this store.
+    // Pass 2: open-web fallback that EXCLUDES the store's own domain. The store's
+    // own pages often don't expose prices in indexed text (JS-rendered), so we
+    // force Tavily to surface third-party sources (news, comparison sites, social
+    // posts) that explicitly mention a price at this store.
     const fallbackQuery = `${label} ${itemName} price Australia`;
-    const fallback = await searchTavily(fallbackQuery);
+    const fallback = await searchTavily(fallbackQuery, { excludeDomain: domain });
     const fallbackResults = fallback.results ?? [];
-    const fallbackExtract = await extractPriceFromResults(itemName, label, fallbackResults);
+    const fallbackExtract = await extractPriceFromResults(itemName, label, fallbackResults, "lenient");
     return { store, ...fallbackExtract };
   } catch (error) {
     console.error(`[WebSearch] Error searching ${store} for "${itemName}":`, error);
