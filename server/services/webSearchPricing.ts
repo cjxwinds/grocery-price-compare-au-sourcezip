@@ -126,7 +126,9 @@ Rules:
 - "price" is the dollar amount the customer pays for the listed pack/quantity (not unit price).
 - "quantity" + "unit" describe the pack size. Examples: 2 + "L", 12 + "pack", 1 + "kg", 500 + "g", 1 + "loaf", 1 + "each".
 - For per-kg fresh produce (loose apples, bananas, etc.) where price is shown as "$X per kg", use price=X, quantity=1, unit="kg".
-- If multiple matching products are listed, pick the one whose name most closely matches the requested item.
+- If multiple matching products are listed (e.g. several brands of milk, several varieties of apple), and the user query is GENERIC (no specific brand or variety mentioned), pick the CHEAPEST per-unit option (lowest $ per kg / per L / per 100g / per each). Compute unit price mentally if needed to compare.
+- If the user query is SPECIFIC (mentions a brand, variety, or attribute like "organic", "free range", "Tip Top", "full cream"), pick the closest match instead of the cheapest.
+- Skip clearly irrelevant items (e.g. "garlic bread" when the query is "bread", "apple juice" when the query is "apple", "almond milk" when the query is "milk") unless the user explicitly asked for them.
 - If you cannot find a clear price clearly attributed to ${storeLabel}, set found=false and price/quantity/unit to null.
 - Prefer a productUrl from ${storeLabel}'s own domain when available; otherwise return the URL of the snippet you used.`,
       },
