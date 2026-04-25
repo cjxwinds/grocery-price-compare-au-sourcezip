@@ -4,7 +4,7 @@ channel = "stable-25_05"
 
 [agent]
 expertMode = true
-integrations = ["perplexity_v0:1.0.0"]
+integrations = ["perplexity_v0:1.0.0", "javascript_openai_ai_integrations:2.0.0"]
 
 [workflows]
 runButton = "Project"
@@ -33,6 +33,10 @@ outputType = "webview"
 [[ports]]
 localPort = 5000
 externalPort = 80
+
+[[ports]]
+localPort = 5001
+externalPort = 3000
 
 [deployment]
 deploymentTarget = "autoscale"

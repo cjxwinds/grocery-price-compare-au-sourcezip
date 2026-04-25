@@ -2,142 +2,217 @@ import { invokeLLM } from "../_core/llm";
 import { PriceResult, calculateUnitPrice } from "./priceSearch";
 
 /**
- * Web search-based price lookup for Australian grocery stores
- * Uses LLM to search and parse real product prices from web results
+ * Web search-based price lookup for Australian grocery stores.
+ *
+ * Strategy:
+ *  1. Use Tavily (https://tavily.com) to perform a real, live web search
+ *     restricted to the grocer's domain.
+ *  2. Pass the returned snippets to an LLM to extract a structured price.
+ *  3. Compute unit price for cross-store comparison.
  */
 
-interface SearchResult {
-  store: "woolworths" | "coles" | "aldi";
+const TAVILY_ENDPOINT = "https://api.tavily.com/search";
+
+const STORE_DOMAINS: Record<StoreName, string> = {
+  woolworths: "woolworths.com.au",
+  coles: "coles.com.au",
+  aldi: "aldi.com.au",
+};
+
+const STORE_LABEL: Record<StoreName, string> = {
+  woolworths: "Woolworths",
+  coles: "Coles",
+  aldi: "ALDI",
+};
+
+type StoreName = "woolworths" | "coles" | "aldi";
+
+interface TavilySearchResult {
+  title?: string;
+  url?: string;
+  content?: string;
+  score?: number;
+}
+
+interface TavilyResponse {
+  results?: TavilySearchResult[];
+  answer?: string | null;
+}
+
+interface ExtractedPrice {
+  found: boolean;
   price: number | null;
   quantity: number | null;
   unit: string | null;
   productUrl: string | null;
-  found: boolean;
-  error?: string;
+  error: string | null;
 }
 
-/**
- * Search for a product at a specific Australian grocery store
- */
-async function searchStoreForProduct(
+interface SearchResult extends ExtractedPrice {
+  store: StoreName;
+}
+
+async function searchTavily(query: string, domain: string): Promise<TavilyResponse> {
+  const apiKey = process.env.TAVILY_API_KEY;
+  if (!apiKey) {
+    throw new Error("TAVILY_API_KEY is not configured");
+  }
+
+  const response = await fetch(TAVILY_ENDPOINT, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      query,
+      include_domains: [domain],
+      search_depth: "basic",
+      max_results: 5,
+      include_answer: false,
+    }),
+  });
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`Tavily search failed: ${response.status} ${response.statusText} ${body}`);
+  }
+
+  return (await response.json()) as TavilyResponse;
+}
+
+async function extractPriceFromResults(
   itemName: string,
-  storeName: "woolworths" | "coles" | "aldi"
-): Promise<SearchResult> {
-  try {
-    const storeUrls = {
-      woolworths: "site:woolworths.com.au",
-      coles: "site:coles.com.au",
-      aldi: "site:aldi.com.au",
-    };
-
-    const searchQuery = `${itemName} price AUD ${storeUrls[storeName]}`;
-
-    // Use LLM to search and extract price information
-    const response = await invokeLLM({
-      messages: [
-        {
-          role: "system",
-          content: `You are a price lookup assistant. Search for the product "${itemName}" at ${storeName} in Australia and extract the current price. 
-          
-Return a JSON object with this structure:
-{
-  "found": boolean,
-  "price": number or null (in AUD),
-  "quantity": number or null (e.g., 2 for "2L", 12 for "12 pack"),
-  "unit": string or null (e.g., "L", "kg", "pack", "unit"),
-  "productUrl": string or null,
-  "error": string or null
-}
-
-If the product is not found at this store, set found to false and price/quantity/unit to null.
-Only return the JSON object, no other text.`,
-        },
-        {
-          role: "user",
-          content: `Find the current price for "${itemName}" at ${storeName} in Australia. Search online if needed.`,
-        },
-      ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "price_result",
-          strict: true,
-          schema: {
-            type: "object",
-            properties: {
-              found: { type: "boolean" },
-              price: { type: ["number", "null"] },
-              quantity: { type: ["number", "null"] },
-              unit: { type: ["string", "null"] },
-              productUrl: { type: ["string", "null"] },
-              error: { type: ["string", "null"] },
-            },
-            required: ["found", "price", "quantity", "unit", "productUrl", "error"],
-            additionalProperties: false,
-          },
-        },
-      },
-    });
-
-    const content = response.choices[0]?.message?.content;
-    if (!content) {
-      return {
-        store: storeName,
-        price: null,
-        quantity: null,
-        unit: null,
-        productUrl: null,
-        found: false,
-        error: "No response from search",
-      };
-    }
-
-    const parsed = typeof content === 'string' ? JSON.parse(content) : content;
+  storeLabel: string,
+  results: TavilySearchResult[]
+): Promise<ExtractedPrice> {
+  if (results.length === 0) {
     return {
-      store: storeName,
-      price: parsed.price,
-      quantity: parsed.quantity,
-      unit: parsed.unit,
-      productUrl: parsed.productUrl,
-      found: parsed.found,
-      error: parsed.error,
-    };
-  } catch (error) {
-    console.error(`[WebSearch] Error searching ${storeName} for "${itemName}":`, error);
-    return {
-      store: storeName,
+      found: false,
       price: null,
       quantity: null,
       unit: null,
       productUrl: null,
+      error: "No search results",
+    };
+  }
+
+  const snippetText = results
+    .map((r, i) => {
+      const parts = [
+        `[${i + 1}] Title: ${r.title ?? ""}`,
+        `URL: ${r.url ?? ""}`,
+        `Snippet: ${(r.content ?? "").slice(0, 800)}`,
+      ];
+      return parts.join("\n");
+    })
+    .join("\n\n");
+
+  const response = await invokeLLM({
+    messages: [
+      {
+        role: "system",
+        content: `You extract product prices from web search snippets for Australian grocery stores.
+
+You will receive several search snippets from ${storeLabel}'s website for the query "${itemName}".
+Pick the snippet that best matches the requested item and extract the current shelf price in AUD.
+
+Rules:
+- Only return prices that explicitly appear in the snippets. Do NOT invent or estimate.
+- "price" is the dollar amount the customer pays for the listed pack/quantity (not unit price).
+- "quantity" + "unit" describe the pack size. Examples: 2 + "L", 12 + "pack", 1 + "kg", 500 + "g", 1 + "loaf", 1 + "each".
+- If multiple matching products are listed, pick the one whose name most closely matches the requested item.
+- If you cannot find a clear price for an item matching "${itemName}" at ${storeLabel}, set found=false and price/quantity/unit to null.
+- Always return the productUrl from the snippet you used.`,
+      },
+      {
+        role: "user",
+        content: `Requested item: "${itemName}"\nStore: ${storeLabel}\n\nSearch snippets:\n${snippetText}`,
+      },
+    ],
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "price_extraction",
+        strict: true,
+        schema: {
+          type: "object",
+          properties: {
+            found: { type: "boolean" },
+            price: { type: ["number", "null"] },
+            quantity: { type: ["number", "null"] },
+            unit: { type: ["string", "null"] },
+            productUrl: { type: ["string", "null"] },
+            error: { type: ["string", "null"] },
+          },
+          required: ["found", "price", "quantity", "unit", "productUrl", "error"],
+          additionalProperties: false,
+        },
+      },
+    },
+  });
+
+  const content = response.choices[0]?.message?.content;
+  if (!content) {
+    return {
       found: false,
+      price: null,
+      quantity: null,
+      unit: null,
+      productUrl: null,
+      error: "Extractor returned no content",
+    };
+  }
+
+  const parsed = typeof content === "string" ? JSON.parse(content) : (content as ExtractedPrice);
+  return {
+    found: Boolean(parsed.found),
+    price: typeof parsed.price === "number" ? parsed.price : null,
+    quantity: typeof parsed.quantity === "number" ? parsed.quantity : null,
+    unit: typeof parsed.unit === "string" ? parsed.unit : null,
+    productUrl: typeof parsed.productUrl === "string" ? parsed.productUrl : null,
+    error: typeof parsed.error === "string" ? parsed.error : null,
+  };
+}
+
+async function searchStoreForProduct(itemName: string, store: StoreName): Promise<SearchResult> {
+  try {
+    const domain = STORE_DOMAINS[store];
+    const label = STORE_LABEL[store];
+    const query = `${itemName} price ${label} Australia`;
+
+    const tavily = await searchTavily(query, domain);
+    const results = tavily.results ?? [];
+
+    const extracted = await extractPriceFromResults(itemName, label, results);
+    return { store, ...extracted };
+  } catch (error) {
+    console.error(`[WebSearch] Error searching ${store} for "${itemName}":`, error);
+    return {
+      store,
+      found: false,
+      price: null,
+      quantity: null,
+      unit: null,
+      productUrl: null,
       error: error instanceof Error ? error.message : "Search failed",
     };
   }
 }
 
-/**
- * Search for a product across all three Australian grocery stores
- */
 export async function searchProductAcrossStores(
   itemName: string,
-  userQuantity?: number,
-  userUnit?: string
+  _userQuantity?: number,
+  _userUnit?: string
 ): Promise<PriceResult[]> {
-  const stores: Array<"woolworths" | "coles" | "aldi"> = ["woolworths", "coles", "aldi"];
+  const stores: StoreName[] = ["woolworths", "coles", "aldi"];
+  const searchResults = await Promise.all(stores.map((s) => searchStoreForProduct(itemName, s)));
 
-  // Search all stores in parallel
-  const searchPromises = stores.map((store) => searchStoreForProduct(itemName, store));
-  const searchResults = await Promise.all(searchPromises);
-
-  // Convert search results to PriceResult format
   return searchResults.map((result) => {
     let unitPrice: number | null = null;
-
     if (result.found && result.price && result.quantity && result.unit) {
       unitPrice = calculateUnitPrice(result.price, result.quantity, result.unit);
     }
-
     return {
       store: result.store,
       price: result.price,
@@ -146,14 +221,11 @@ export async function searchProductAcrossStores(
       unitPrice,
       productUrl: result.productUrl,
       found: result.found,
-      error: result.error,
+      error: result.error ?? undefined,
     };
   });
 }
 
-/**
- * Search for multiple items across stores
- */
 export async function searchMultipleProductsAcrossStores(
   items: Array<{ name: string; quantity?: number; unit?: string }>
 ): Promise<
@@ -162,19 +234,15 @@ export async function searchMultipleProductsAcrossStores(
     quantity?: number;
     unit?: string;
     prices: PriceResult[];
-    cheapestStore: "woolworths" | "coles" | "aldi" | null;
+    cheapestStore: StoreName | null;
   }>
 > {
-  const results = await Promise.all(
+  return Promise.all(
     items.map(async (item) => {
       const prices = await searchProductAcrossStores(item.name, item.quantity, item.unit);
-      
-      // Find cheapest store based on unit price
-      const foundPrices = prices.filter(
-        (p) => p.found && p.unitPrice !== null && p.unitPrice > 0
-      );
-      
-      let cheapestStore: "woolworths" | "coles" | "aldi" | null = null;
+      const foundPrices = prices.filter((p) => p.found && p.unitPrice !== null && p.unitPrice > 0);
+
+      let cheapestStore: StoreName | null = null;
       if (foundPrices.length > 0) {
         cheapestStore = foundPrices.reduce((cheapest, current) => {
           if (!cheapest.unitPrice || (current.unitPrice && current.unitPrice < cheapest.unitPrice)) {
@@ -193,6 +261,4 @@ export async function searchMultipleProductsAcrossStores(
       };
     })
   );
-
-  return results;
 }
