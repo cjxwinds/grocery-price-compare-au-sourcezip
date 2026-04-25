@@ -214,12 +214,32 @@ async function searchStoreForProduct(itemName: string, store: StoreName): Promis
     // Pass 2: open-web fallback that EXCLUDES the store's own domain. The store's
     // own pages often don't expose prices in indexed text (JS-rendered), so we
     // force Tavily to surface third-party sources (news, comparison sites, social
-    // posts) that explicitly mention a price at this store.
-    const fallbackQuery = `${label} ${itemName} price Australia`;
-    const fallback = await searchTavily(fallbackQuery, { excludeDomain: domain });
-    const fallbackResults = fallback.results ?? [];
-    const fallbackExtract = await extractPriceFromResults(itemName, label, fallbackResults, "lenient");
-    return { store, ...fallbackExtract };
+    // posts) that explicitly mention a price at this store. Run two complementary
+    // queries in parallel — one direct, one comparison-focused — then merge and
+    // de-duplicate snippets for richer context.
+    const directQuery = `${label} ${itemName} price Australia`;
+    const compareQuery = `${itemName} price comparison Coles Woolworths Aldi Australia`;
+    const [direct, compare] = await Promise.all([
+      searchTavily(directQuery, { excludeDomain: domain }),
+      searchTavily(compareQuery, { excludeDomain: domain }),
+    ]);
+    const seen = new Set<string>();
+    const merged: TavilySearchResult[] = [];
+    for (const r of [...(direct.results ?? []), ...(compare.results ?? [])]) {
+      const key = r.url ?? `${r.title}|${(r.content ?? "").slice(0, 80)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(r);
+    }
+
+    // First lenient extraction attempt
+    let extract = await extractPriceFromResults(itemName, label, merged, "lenient");
+    // If empty, retry once — LLM is non-deterministic and a second pass with the
+    // same snippets often succeeds.
+    if (!extract.found || !extract.price) {
+      extract = await extractPriceFromResults(itemName, label, merged, "lenient");
+    }
+    return { store, ...extract };
   } catch (error) {
     console.error(`[WebSearch] Error searching ${store} for "${itemName}":`, error);
     return {
