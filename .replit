@@ -4,6 +4,7 @@ channel = "stable-25_05"
 
 [agent]
 expertMode = true
+integrations = ["perplexity_v0:1.0.0"]
 
 [workflows]
 runButton = "Project"
