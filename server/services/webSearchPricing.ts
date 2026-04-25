@@ -52,11 +52,19 @@ interface SearchResult extends ExtractedPrice {
   store: StoreName;
 }
 
-async function searchTavily(query: string, domain: string): Promise<TavilyResponse> {
+async function searchTavily(query: string, domain?: string): Promise<TavilyResponse> {
   const apiKey = process.env.TAVILY_API_KEY;
   if (!apiKey) {
     throw new Error("TAVILY_API_KEY is not configured");
   }
+
+  const body: Record<string, unknown> = {
+    query,
+    search_depth: "advanced",
+    max_results: 6,
+    include_answer: false,
+  };
+  if (domain) body.include_domains = [domain];
 
   const response = await fetch(TAVILY_ENDPOINT, {
     method: "POST",
@@ -64,18 +72,12 @@ async function searchTavily(query: string, domain: string): Promise<TavilyRespon
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify({
-      query,
-      include_domains: [domain],
-      search_depth: "basic",
-      max_results: 5,
-      include_answer: false,
-    }),
+    body: JSON.stringify(body),
   });
 
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new Error(`Tavily search failed: ${response.status} ${response.statusText} ${body}`);
+    const errBody = await response.text().catch(() => "");
+    throw new Error(`Tavily search failed: ${response.status} ${response.statusText} ${errBody}`);
   }
 
   return (await response.json()) as TavilyResponse;
@@ -114,16 +116,19 @@ async function extractPriceFromResults(
         role: "system",
         content: `You extract product prices from web search snippets for Australian grocery stores.
 
-You will receive several search snippets from ${storeLabel}'s website for the query "${itemName}".
-Pick the snippet that best matches the requested item and extract the current shelf price in AUD.
+You will receive several search snippets for the query "${itemName}" at ${storeLabel}.
+Some snippets may be from ${storeLabel}'s own website; others may be from comparison sites, news articles, or social posts that explicitly mention a ${storeLabel} price.
+Pick the snippet that best matches the requested item and extract the current shelf price in AUD that is explicitly attributed to ${storeLabel}.
 
 Rules:
 - Only return prices that explicitly appear in the snippets. Do NOT invent or estimate.
+- The price MUST be attributed to ${storeLabel} (either from ${storeLabel}'s own page, or a snippet that says "${storeLabel} - $X" or similar). Do NOT use a price that belongs to a different store (e.g. don't use a Coles price for ${storeLabel}).
 - "price" is the dollar amount the customer pays for the listed pack/quantity (not unit price).
 - "quantity" + "unit" describe the pack size. Examples: 2 + "L", 12 + "pack", 1 + "kg", 500 + "g", 1 + "loaf", 1 + "each".
+- For per-kg fresh produce (loose apples, bananas, etc.) where price is shown as "$X per kg", use price=X, quantity=1, unit="kg".
 - If multiple matching products are listed, pick the one whose name most closely matches the requested item.
-- If you cannot find a clear price for an item matching "${itemName}" at ${storeLabel}, set found=false and price/quantity/unit to null.
-- Always return the productUrl from the snippet you used.`,
+- If you cannot find a clear price clearly attributed to ${storeLabel}, set found=false and price/quantity/unit to null.
+- Prefer a productUrl from ${storeLabel}'s own domain when available; otherwise return the URL of the snippet you used.`,
       },
       {
         role: "user",
@@ -176,16 +181,26 @@ Rules:
 }
 
 async function searchStoreForProduct(itemName: string, store: StoreName): Promise<SearchResult> {
+  const domain = STORE_DOMAINS[store];
+  const label = STORE_LABEL[store];
+
   try {
-    const domain = STORE_DOMAINS[store];
-    const label = STORE_LABEL[store];
-    const query = `${itemName} price ${label} Australia`;
+    // Pass 1: search restricted to the store's official domain (preferred — canonical price).
+    const primaryQuery = `${itemName} price ${label} Australia`;
+    const primary = await searchTavily(primaryQuery, domain);
+    const primaryResults = primary.results ?? [];
+    const primaryExtract = await extractPriceFromResults(itemName, label, primaryResults);
+    if (primaryExtract.found && primaryExtract.price) {
+      return { store, ...primaryExtract };
+    }
 
-    const tavily = await searchTavily(query, domain);
-    const results = tavily.results ?? [];
-
-    const extracted = await extractPriceFromResults(itemName, label, results);
-    return { store, ...extracted };
+    // Pass 2: fall back to a broader open-web search and let the LLM pick a result
+    // that explicitly attributes a price to this store.
+    const fallbackQuery = `${label} ${itemName} price Australia`;
+    const fallback = await searchTavily(fallbackQuery);
+    const fallbackResults = fallback.results ?? [];
+    const fallbackExtract = await extractPriceFromResults(itemName, label, fallbackResults);
+    return { store, ...fallbackExtract };
   } catch (error) {
     console.error(`[WebSearch] Error searching ${store} for "${itemName}":`, error);
     return {
