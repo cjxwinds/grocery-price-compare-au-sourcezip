@@ -2,6 +2,12 @@
 **/node_modules
 .pnpm-store/
 
+# Local portable toolchain (used by dev automation; not part of app source)
+.tools/
+
+# Cached / extract noise (never commit — huge)
+.local/
+
 # Build outputs
 dist/
 build/

@@ -1,79 +1,92 @@
-import { invokeLLM } from "../_core/llm";
-
 export interface ExtractedItem {
   name: string;
   quantity?: number;
   unit?: string;
 }
 
+const UNIT_ALIASES: Record<string, string> = {
+  l: "L",
+  litre: "L",
+  litres: "L",
+  liter: "L",
+  liters: "L",
+  ml: "ml",
+  millilitre: "ml",
+  millilitres: "ml",
+  milliliter: "ml",
+  milliliters: "ml",
+  kg: "kg",
+  kilogram: "kg",
+  kilograms: "kg",
+  g: "g",
+  gram: "g",
+  grams: "g",
+  pack: "pack",
+  packs: "pack",
+  pkt: "pack",
+  pkts: "pack",
+  loaf: "loaf",
+  loaves: "loaf",
+  each: "unit",
+  unit: "unit",
+  units: "unit",
+  dozen: "pack",
+};
+
+function normalizeUnit(raw: string): string {
+  const key = raw.toLowerCase().trim();
+  return UNIT_ALIASES[key] ?? raw;
+}
+
 /**
- * Uses LLM to extract individual grocery items from free-form shopping list text
- * Handles various formats and normalizes quantities and units
+ * Lightweight line-based parsing (comma / newline separated).
+ * Tavily-backed flows do not rely on OpenAI for list parsing.
+ */
+function parseShoppingSegment(segment: string): ExtractedItem | null {
+  const s = segment.trim().replace(/\s+/g, " ");
+  if (!s) return null;
+
+  let m = s.match(
+    /^(.+?)\s+(\d+(?:\.\d+)?)\s*(kg|kgs|g|L|l|ml|pack|packs|pkt|pkts|loaf|loaves|each|unit|units|dozen)\s*$/i,
+  );
+  if (m) {
+    return { name: m[1].trim(), quantity: parseFloat(m[2]), unit: normalizeUnit(m[3]) };
+  }
+
+  m = s.match(/^(\d+(?:\.\d+)?)\s*(kg|kgs|g|L|l|ml|pack|packs|loaf|loaves)\s+(.+)$/i);
+  if (m) {
+    return { name: m[3].trim(), quantity: parseFloat(m[1]), unit: normalizeUnit(m[2]) };
+  }
+
+  m = s.match(/^(.+?)\s+(\d+(?:\.\d+)?)\s*$/);
+  if (m && m[1].length >= 2) {
+    return { name: m[1].trim(), quantity: parseFloat(m[2]), unit: "unit" };
+  }
+
+  return { name: s };
+}
+
+function splitShoppingList(rawInput: string): string[] {
+  return rawInput
+    .replace(/^[\-\*\u2022]\s*/gm, "")
+    .split(/[,;\n]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Parses free-form shopping list text without calling an LLM.
  */
 export async function extractGroceryItems(rawInput: string): Promise<ExtractedItem[]> {
-  const systemPrompt = `You are a grocery shopping list parser. Extract individual items from the user's shopping list.
-For each item, identify:
-1. The product name (e.g., "milk", "eggs", "chicken breast")
-2. The quantity (if specified, e.g., 2, 12, 1)
-3. The unit (if specified, e.g., "L", "pack", "kg")
-
-Return a JSON array of objects with keys: name, quantity (number or null), unit (string or null).
-Be smart about common grocery items and their typical units:
-- Milk: liters (L)
-- Eggs: pack or count
-- Bread: unit or loaf
-- Meat: kilograms (kg)
-- Vegetables: kilograms (kg) or units
-
-Examples:
-- "milk 2L" -> {name: "milk", quantity: 2, unit: "L"}
-- "eggs 12 pack" -> {name: "eggs", quantity: 12, unit: "pack"}
-- "bread" -> {name: "bread", quantity: null, unit: null}
-- "chicken breast 1kg" -> {name: "chicken breast", quantity: 1, unit: "kg"}`;
-
-  const response = await invokeLLM({
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: `Extract items from this shopping list:\n${rawInput}` },
-    ],
-    response_format: {
-      type: "json_schema",
-      json_schema: {
-        name: "grocery_items",
-        strict: true,
-        schema: {
-          type: "object",
-          properties: {
-            items: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  name: { type: "string", description: "Product name" },
-                  quantity: { type: ["number", "null"], description: "Quantity value" },
-                  unit: { type: ["string", "null"], description: "Unit of measurement" },
-                },
-                required: ["name", "quantity", "unit"],
-                additionalProperties: false,
-              },
-            },
-          },
-          required: ["items"],
-          additionalProperties: false,
-        },
-      },
-    },
-  });
-
-  try {
-    const content = response.choices[0]?.message.content;
-    if (!content) throw new Error("No response from LLM");
-    
-    const contentStr = typeof content === 'string' ? content : JSON.stringify(content);
-    const parsed = JSON.parse(contentStr);
-    return parsed.items || [];
-  } catch (error) {
-    console.error("[ItemExtraction] Failed to parse LLM response:", error);
-    throw new Error("Failed to extract items from shopping list");
+  const segments = splitShoppingList(rawInput);
+  const items: ExtractedItem[] = [];
+  for (const seg of segments) {
+    const parsed = parseShoppingSegment(seg);
+    if (parsed) items.push(parsed);
   }
+
+  if (items.length === 0) {
+    throw new Error("No items could be extracted from the shopping list");
+  }
+  return items;
 }

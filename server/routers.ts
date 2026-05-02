@@ -30,7 +30,6 @@ export const appRouter = router({
       }))
       .mutation(async ({ input }) => {
         try {
-          // Extract items using LLM
           const extractedItems = await extractGroceryItems(input.shoppingList);
 
           if (extractedItems.length === 0) {
